@@ -53,6 +53,11 @@ import {
   THREAD_DETAILS_PANEL_LABEL_CLASS,
 } from "./threadDetailsPanelStyles";
 import { Menu, MenuPopup } from "../ui/menu";
+import {
+  readInitialPowertoolsPinned,
+  ThreadDetailsPowertools,
+  type ThreadDetailsPowertoolsInput,
+} from "../powertools/ThreadDetailsPowertools";
 
 interface ThreadDetailsPanelProps extends Pick<
   ComponentProps<typeof ThreadDetailsCard>,
@@ -98,12 +103,14 @@ interface ThreadDetailsPanelProps extends Pick<
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
   usage: ThreadDetailsUsageInput;
   taskList: TaskListPlan | null;
+  powertools?: ThreadDetailsPowertoolsInput;
 }
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const visible = useClientSettings(resolveThreadDetailsVisibility);
   const order = useClientSettings(resolveThreadDetailsOrder);
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
+  const [powertoolsPinned, setPowertoolsPinned] = useState(readInitialPowertoolsPinned);
   const t3File = useT3ProjectFileState(
     props.environmentId,
     props.activeProjectScripts && visible.scripts ? props.gitCwd : null,
@@ -163,6 +170,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       threadRef={{ environmentId: props.environmentId, threadId: props.threadId }}
       anchor={props.anchor}
       handle={props.handle}
+      pinned={props.powertools !== undefined && powertoolsPinned}
       contentKey={`${order.join()}:${THREAD_DETAILS_ITEMS.filter((item) => visible[item.id])
         .map((item) => item.id)
         .join()}`}
@@ -325,6 +333,16 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
+              {props.powertools !== undefined ? (
+                <ThreadDetailsPowertools
+                  environmentId={props.environmentId}
+                  usage={props.usage}
+                  taskList={props.taskList}
+                  powertools={props.powertools}
+                  pinned={powertoolsPinned}
+                  onPinnedChange={setPowertoolsPinned}
+                />
+              ) : null}
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}

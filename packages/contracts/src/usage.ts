@@ -185,3 +185,23 @@ export class UsageReadError extends Schema.TaggedError<UsageReadError>()("UsageR
     return `Usage read failed (${this.reason}): ${this.detail}`;
   }
 }
+
+export const UsageModelRateEntry = Schema.Struct({
+  inputCostPerToken: Schema.Number,
+  outputCostPerToken: Schema.Number,
+  cacheReadCostPerToken: Schema.Number,
+  cacheCreationCostPerToken: Schema.Number,
+});
+export type UsageModelRateEntry = typeof UsageModelRateEntry.Type;
+
+export const UsageModelRatesInput = Schema.Struct({
+  models: Schema.Array(TrimmedNonEmptyString),
+  provider: Schema.optional(UsageProviderKind),
+});
+export type UsageModelRatesInput = typeof UsageModelRatesInput.Type;
+
+export const UsageModelRatesResult = Schema.Struct({
+  rates: Schema.Record(Schema.String, UsageModelRateEntry),
+  pricing: UsagePricing,
+});
+export type UsageModelRatesResult = typeof UsageModelRatesResult.Type;

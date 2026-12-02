@@ -4393,6 +4393,13 @@ export default function ChatView(props: ChatViewProps) {
                     contextWindow: activeContextWindow,
                   }}
                   taskList={findLatestTaskList(serverProjection)}
+                  powertools={{
+                    projection: serverProjection,
+                    liveTokenUsage: activeThreadLiveTokenUsage,
+                    providerDriver: selectedProvider,
+                    isWorking,
+                    activeWorkStartedAt,
+                  }}
                 />
 
                 <PullRequestThreadDialogHost

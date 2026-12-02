@@ -1830,6 +1830,11 @@ export function createServerEnvironmentAtoms<R, E>(
       // server again, which reuses a Registry index fetched in the last five minutes.
       staleTimeMs: 5 * 60_000,
     }),
+    usageModelRates: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:usage-model-rates",
+      tag: WS_METHODS.serverGetUsageModelRates,
+      staleTimeMs: 5 * 60_000,
+    }),
     configProjection,
     welcome,
     updateOutcome: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
