@@ -248,9 +248,18 @@ jobs:
     name: Package & release macOS arm64
     needs: [sync, build_bundle]
     if: needs.sync.outputs.should_build == 'true'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
+      - name: Select Xcode 26+ for Apple Speech helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode_app="$(ls -d /Applications/Xcode_2[6-9]*.app /Applications/Xcode_[3-9][0-9]*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$xcode_app" ]]; then
+            sudo xcode-select -s "${xcode_app}/Contents/Developer"
+          fi
+          xcodebuild -version
       - name: Checkout custom commit
         shell: bash
         env:
