@@ -2,17 +2,26 @@ name: Custom Sync & macOS Release
 
 on:
   schedule:
-    # 每天北京时间 04:17（UTC 20:17）自动同步上游并在有更新时构建发布
+    # 每天北京时间 04:17（UTC 20:17）自动跟随上游最新已验证 Nightly/正式 Release 并在有更新时构建发布
     - cron: "17 20 * * *"
   workflow_dispatch:
     inputs:
+      sync_source:
+        description: "上游同步基准（默认跟随最新已验证 Nightly/正式 Release）"
+        required: false
+        default: nightly-release
+        type: choice
+        options:
+          - nightly-release
+          - stable-release
+          - main
       force_build:
         description: "即使没有新提交也强制构建发布"
         required: false
         default: false
         type: boolean
       skip_sync:
-        description: "跳过同步上游 main，直接构建当前 custom 分支"
+        description: "跳过同步上游，直接构建当前 custom 分支"
         required: false
         default: false
         type: boolean
@@ -53,6 +62,7 @@ jobs:
       should_build: ${{ steps.sync_and_meta.outputs.should_build }}
       ref: ${{ steps.sync_and_meta.outputs.ref }}
       short_sha: ${{ steps.sync_and_meta.outputs.short_sha }}
+      upstream_ref: ${{ steps.sync_and_meta.outputs.upstream_ref }}
       upstream_sha: ${{ steps.sync_and_meta.outputs.upstream_sha }}
       version: ${{ steps.sync_and_meta.outputs.version }}
       tag: ${{ steps.sync_and_meta.outputs.tag }}
@@ -75,11 +85,12 @@ jobs:
           git checkout -B custom origin/custom
 
       - id: sync_and_meta
-        name: Rebase custom onto upstream/main and decide build
+        name: Rebase custom onto upstream release and decide build
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           HAS_CUSTOM_PAT: ${{ secrets.CUSTOM_SYNC_PAT != '' && 'true' || 'false' }}
+          SYNC_SOURCE: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_source || 'nightly-release' }}
           FORCE_BUILD: ${{ inputs.force_build == true && 'true' || 'false' }}
           SKIP_SYNC: ${{ inputs.skip_sync == true && 'true' || 'false' }}
           INPUT_CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.release_channel || 'nightly' }}
@@ -94,6 +105,8 @@ jobs:
           old_custom_sha="$(git rev-parse origin/custom)"
           old_main_sha="$(git rev-parse origin/main)"
           has_updates="false"
+          upstream_ref="origin/main"
+          upstream_sha="$old_main_sha"
 
           push_or_explain() {
             if ! git push "$@"; then
@@ -106,28 +119,59 @@ jobs:
 
           if [[ "$SKIP_SYNC" != "true" ]]; then
             git remote add upstream https://github.com/pingdotgg/t3code.git
-            git fetch --no-tags upstream main
-            upstream_sha="$(git rev-parse upstream/main)"
 
-            if [[ "$upstream_sha" != "$old_main_sha" ]]; then
+            if [[ "$SYNC_SOURCE" == "main" ]]; then
+              git fetch --no-tags upstream main
+              upstream_ref="main"
+              target_sha="$(git rev-parse upstream/main)"
+            elif [[ "$SYNC_SOURCE" == "stable-release" ]]; then
+              target_tag="$(gh api 'repos/pingdotgg/t3code/releases?per_page=30' --jq '[.[] | select(.draft == false and .prerelease == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))] | .[0].tag_name // empty')"
+              if [[ -z "$target_tag" ]]; then
+                echo "::error::未能从 pingdotgg/t3code 解析到正式版 Release Tag。"
+                exit 1
+              fi
+              git fetch --no-tags upstream "refs/tags/${target_tag}:refs/tags/${target_tag}"
+              upstream_ref="$target_tag"
+              target_sha="$(git rev-parse "${target_tag}^{commit}")"
+            else
+              # 跟随上游最新已发布的 Nightly 或正式版 Release Tag（排除 preview/pr 内部测试标签）
+              target_tag="$(gh api 'repos/pingdotgg/t3code/releases?per_page=30' --jq '[.[] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-nightly\\.[0-9]{8}\\.[0-9]+)?$")))] | .[0].tag_name // empty')"
+              if [[ -z "$target_tag" ]]; then
+                echo "::error::未能从 pingdotgg/t3code 解析到最新 Nightly/正式 Release Tag。"
+                exit 1
+              fi
+              git fetch --no-tags upstream "refs/tags/${target_tag}:refs/tags/${target_tag}"
+              upstream_ref="$target_tag"
+              target_sha="$(git rev-parse "${target_tag}^{commit}")"
+            fi
+
+            if git merge-base --is-ancestor "$target_sha" "$old_main_sha"; then
+              echo "origin/main (${old_main_sha:0:12}) 已包含目标 ${upstream_ref} (${target_sha:0:12})，不回退，保持当前基线。"
+              upstream_sha="$old_main_sha"
+              new_custom_sha="$old_custom_sha"
+            else
+              if ! git merge-base --is-ancestor "$old_main_sha" "$target_sha"; then
+                echo "::error::origin/main (${old_main_sha:0:12}) 无法快进到 ${upstream_ref} (${target_sha:0:12})，已安全中止。"
+                exit 1
+              fi
+              upstream_sha="$target_sha"
               git branch -f main "$upstream_sha"
               push_or_explain origin "refs/heads/main:refs/heads/main"
-            fi
 
-            git checkout custom
-            if ! git rebase main; then
-              git rebase --abort || true
-              echo "::error::Rebase custom onto upstream/main failed with conflicts. Aborted safely without touching remote custom branch."
-              exit 1
-            fi
+              git checkout custom
+              if ! git rebase main; then
+                git rebase --abort || true
+                echo "::error::Rebase custom onto ${upstream_ref} (${upstream_sha:0:12}) failed with conflicts. Aborted safely without touching remote custom branch."
+                exit 1
+              fi
 
-            new_custom_sha="$(git rev-parse HEAD)"
-            if [[ "$new_custom_sha" != "$old_custom_sha" ]]; then
-              push_or_explain --force-with-lease="refs/heads/custom:${old_custom_sha}" origin "HEAD:refs/heads/custom"
-              has_updates="true"
+              new_custom_sha="$(git rev-parse HEAD)"
+              if [[ "$new_custom_sha" != "$old_custom_sha" ]]; then
+                push_or_explain --force-with-lease="refs/heads/custom:${old_custom_sha}" origin "HEAD:refs/heads/custom"
+                has_updates="true"
+              fi
             fi
           else
-            upstream_sha="$old_main_sha"
             new_custom_sha="$old_custom_sha"
           fi
 
@@ -167,6 +211,7 @@ jobs:
             echo "should_build=${should_build}"
             echo "ref=${new_custom_sha}"
             echo "short_sha=${short_sha}"
+            echo "upstream_ref=${upstream_ref}"
             echo "upstream_sha=${upstream_sha:0:12}"
             echo "version=${version}"
             echo "tag=${tag}"
@@ -175,7 +220,7 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Sync result: should_build=${should_build}, has_updates=${has_updates}, already_released=${already_released}, version=${version}, ref=${short_sha}"
+          echo "Sync result: source=${SYNC_SOURCE}, upstream=${upstream_ref}(${upstream_sha:0:12}), should_build=${should_build}, has_updates=${has_updates}, already_released=${already_released}, version=${version}, ref=${short_sha}"
 
   build_bundle:
     name: Build JS bundle (Ubuntu)
@@ -388,6 +433,7 @@ jobs:
           RELEASE_NAME: ${{ needs.sync.outputs.release_name }}
           IS_PRERELEASE: ${{ needs.sync.outputs.is_prerelease }}
           REF_SHA: ${{ needs.sync.outputs.ref }}
+          UPSTREAM_REF: ${{ needs.sync.outputs.upstream_ref }}
           UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
           CHANNEL: ${{ needs.sync.outputs.release_channel }}
         run: |
@@ -404,14 +450,14 @@ jobs:
           ## T3 Code Custom macOS Build
 
           - **Commit**: \`${REF_SHA}\`
-          - **Upstream main**: \`${UPSTREAM_SHA}\`
+          - **Upstream base**: \`${UPSTREAM_REF}\` (\`${UPSTREAM_SHA}\`)
           - **Channel**: \`${CHANNEL}\`
           - **Signing**: Unsigned (ad-hoc / personal fork build)
 
           ### 首次安装提示（免证书版本）
           解压并拖入 \`/Applications\` 后，若 macOS 提示无法验证开发者，请在终端执行一次：
           \`\`\`bash
-          xattr -cr "/Applications/T3 Code.app"
+          xattr -cr "/Applications/T3 Code (Nightly).app"
           \`\`\`
           后续可直接在应用内检查并完成自更新（自动解压替换并去除隔离属性）。
           EOF
