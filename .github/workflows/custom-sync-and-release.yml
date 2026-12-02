@@ -2,8 +2,8 @@ name: Custom Sync & macOS Release
 
 on:
   schedule:
-    # 每天北京时间 04:17（UTC 20:17）自动跟随上游最新已验证 Nightly/正式 Release 并在有更新时构建发布
-    - cron: "17 20 * * *"
+    # 每天北京时间 14:17（UTC 06:17，避开欧美 MacCloud 高峰）自动跟随上游最新已验证 Nightly/正式 Release
+    - cron: "17 6 * * *"
   workflow_dispatch:
     inputs:
       sync_source:
