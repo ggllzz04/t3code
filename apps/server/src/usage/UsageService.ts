@@ -8,6 +8,9 @@ import {
   type ServerSettings as ServerSettingsValue,
   type UsageProviderKind,
   type UsageSource,
+  type UsageModelRateEntry,
+  type UsageModelRatesInput,
+  type UsageModelRatesResult,
   type UsagePricing,
   type UsageSummary,
   type UsageSummaryInput,
@@ -53,6 +56,7 @@ import {
 import {
   createOverrideRateTable,
   isUnlistedModel,
+  lookupRate,
   parseRateTable,
   type RateTable,
 } from "./usagePricing.ts";
@@ -171,6 +175,7 @@ export class UsageService extends Context.Service<
   UsageService,
   {
     readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
+    readonly readModelRates: (input: UsageModelRatesInput) => Effect.Effect<UsageModelRatesResult>;
     readonly refreshRates: Effect.Effect<UsagePricing>;
   }
 >()("t3/usage/UsageService") {}
@@ -1349,7 +1354,46 @@ export const make = Effect.gen(function* () {
     return yield* Deferred.await(deferred);
   });
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  const readModelRates = Effect.fn("UsageService.readModelRates")(function* (
+    input: UsageModelRatesInput,
+  ) {
+    yield* ensureRates(false);
+    const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => null));
+    const priceOverrides = settings
+      ? createOverrideRateTable(settings.usagePriceOverrides)
+      : undefined;
+    const modelAliases = settings ? resolveModelAliases(settings.usageModelAliases) : new Map();
+    const rateModelMapper = input.provider ? providerRateModels.get(input.provider) : undefined;
+    const resolved: Record<string, UsageModelRateEntry> = {};
+
+    for (const rawModel of input.models) {
+      const model = rawModel.trim();
+      if (!model || resolved[model] !== undefined) continue;
+      const aliased = modelAliases.get(model) ?? model;
+      const override = priceOverrides?.get(aliased.trim()) ?? priceOverrides?.get(model);
+      const mapped = rateModelMapper?.(aliased);
+      const rate =
+        override ??
+        (mapped ? lookupRate(rates, mapped) : null) ??
+        lookupRate(rates, aliased) ??
+        lookupRate(rates, model);
+      if (rate !== null) {
+        resolved[model] = {
+          inputCostPerToken: rate.inputCostPerToken,
+          outputCostPerToken: rate.outputCostPerToken,
+          cacheReadCostPerToken: rate.cacheReadCostPerToken,
+          cacheCreationCostPerToken: rate.cacheCreationCostPerToken,
+        };
+      }
+    }
+
+    return {
+      rates: resolved,
+      pricing: pricing(),
+    } satisfies UsageModelRatesResult;
+  });
+
+  return { readSummary, readModelRates, refreshRates, awaitPersisted } as const;
 });
 
 export const layer = Layer.effect(UsageService, make);

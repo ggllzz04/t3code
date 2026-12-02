@@ -59,6 +59,13 @@ import {
   reduceDesktopUpdateStateOnUpdateAvailable,
   resolveNotAppliedInstallVersion,
 } from "./updateMachine.ts";
+import {
+  createGithubZipUpdater,
+  resolveUnsignedMacGithubFeed,
+  type GithubZipDownloadedUpdate,
+  type GithubZipReleaseCandidate,
+  type GithubZipUpdaterController,
+} from "./custom/GithubZipUpdater.ts";
 
 const CHANNEL_CHANGE_RETRY_DELAY = Duration.seconds(1);
 const CHANNEL_CHANGE_RETRIES = 30;
@@ -409,6 +416,15 @@ export const make = Effect.gen(function* () {
   const lastLoggedDownloadMilestoneRef = yield* Ref.make(-1);
   const notAppliedVersionRef = yield* Ref.make(Option.none<string>());
   const downloadedFileRef = yield* Ref.make(Option.none<string>());
+  const githubZipUpdaterRef = yield* Ref.make<Option.Option<GithubZipUpdaterController>>(
+    Option.none(),
+  );
+  const githubZipCandidateRef = yield* Ref.make<Option.Option<GithubZipReleaseCandidate>>(
+    Option.none(),
+  );
+  const githubZipDownloadedRef = yield* Ref.make<Option.Option<GithubZipDownloadedUpdate>>(
+    Option.none(),
+  );
   // The release a track switch's database check cleared. A build crosses to another track only
   // through such a switch, and never below that release: version order alone cannot tell whether
   // a Stable knows a Nightly's migrations.
@@ -577,6 +593,13 @@ export const make = Effect.gen(function* () {
   ) {
     yield* Effect.annotateCurrentSpan({ channel });
     const allowsPrerelease = channel === "nightly";
+    if (Option.isSome(yield* Ref.get(githubZipUpdaterRef))) {
+      yield* logUpdaterInfo("using update channel (GitHub zip updater)", {
+        channel,
+        allowPrerelease: allowsPrerelease,
+      });
+      return;
+    }
     yield* electronUpdater.setChannel(channel);
     yield* electronUpdater.setAllowPrerelease(allowsPrerelease);
     // An older build can lack migrations this one ran. Only a guarded track switch's own check
@@ -629,6 +652,44 @@ export const make = Effect.gen(function* () {
         yield* setState(reduceDesktopUpdateStateOnCheckStart(state, yield* currentIsoTimestamp));
       }
       yield* logUpdaterInfo("checking for updates", { reason });
+
+      const githubZipUpdater = yield* Ref.get(githubZipUpdaterRef);
+      if (Option.isSome(githubZipUpdater)) {
+        return yield* githubZipUpdater.value.check({ channel: state.channel, allowDowngrade }).pipe(
+          Effect.flatMap((candidate) =>
+            candidate === null
+              ? Ref.set(githubZipCandidateRef, Option.none()).pipe(
+                  Effect.andThen(handleUpdateNotAvailable),
+                )
+              : Ref.set(githubZipCandidateRef, Option.some(candidate)).pipe(
+                  Effect.andThen(
+                    handleUpdateAvailable({
+                      version: candidate.version,
+                      releaseName: candidate.releaseName,
+                      releaseNotes: candidate.releaseNotes,
+                      ...(candidate.releaseDate ? { releaseDate: candidate.releaseDate } : {}),
+                    }),
+                  ),
+                ),
+          ),
+          Effect.as(true),
+          Effect.catchTags({
+            GithubZipUpdateError: Effect.fn("desktop.updates.handleGithubZipCheckFailure")(
+              function* (error) {
+                const failedAt = yield* currentIsoTimestamp;
+                yield* updateState((current) =>
+                  reduceDesktopUpdateStateOnCheckFailure(current, error.message, failedAt),
+                );
+                yield* logUpdaterError(error.message, {
+                  errorTag: error._tag,
+                  cause: describeUpdateErrorCause(error.cause),
+                });
+                return true;
+              },
+            ),
+          }),
+        );
+      }
 
       return yield* runUpdaterCheck(allowDowngrade).pipe(
         Effect.as(true),
@@ -689,27 +750,104 @@ export const make = Effect.gen(function* () {
     const offered = yield* Ref.get(updateStateRef);
     let state = offered;
     return yield* Effect.gen(function* () {
+      const githubZipUpdater = yield* Ref.get(githubZipUpdaterRef);
       if (refresh) {
         // electron-updater downloads what its last check found, which can be hours old.
         yield* logUpdaterInfo("checking for updates", { reason: "download" });
-        yield* runUpdaterCheck(
-          offered.channel !== desktopUpdateChannelOf(environment.appVersion),
-        ).pipe(
-          // A failed check keeps electron-updater's earlier result, so the known offer still downloads.
-          Effect.catchTags({
-            ElectronUpdaterCheckForUpdatesError: (error) =>
-              logUpdaterWarning(error.message, {
-                errorTag: error._tag,
-                cause: describeUpdateErrorCause(error.cause),
+        const allowRefreshDowngrade =
+          offered.channel !== desktopUpdateChannelOf(environment.appVersion);
+        if (Option.isSome(githubZipUpdater)) {
+          yield* githubZipUpdater.value
+            .check({ channel: offered.channel, allowDowngrade: allowRefreshDowngrade })
+            .pipe(
+              Effect.flatMap((candidate) =>
+                candidate === null
+                  ? Ref.set(githubZipCandidateRef, Option.none()).pipe(
+                      Effect.andThen(handleUpdateNotAvailable),
+                    )
+                  : Ref.set(githubZipCandidateRef, Option.some(candidate)).pipe(
+                      Effect.andThen(
+                        handleUpdateAvailable({
+                          version: candidate.version,
+                          releaseName: candidate.releaseName,
+                          releaseNotes: candidate.releaseNotes,
+                          ...(candidate.releaseDate ? { releaseDate: candidate.releaseDate } : {}),
+                        }),
+                      ),
+                    ),
+              ),
+              Effect.catchTags({
+                GithubZipUpdateError: (error) =>
+                  logUpdaterWarning(error.message, {
+                    errorTag: error._tag,
+                    cause: describeUpdateErrorCause(error.cause),
+                  }),
               }),
-          }),
-        );
+            );
+        } else {
+          yield* runUpdaterCheck(allowRefreshDowngrade).pipe(
+            // A failed check keeps electron-updater's earlier result, so the known offer still downloads.
+            Effect.catchTags({
+              ElectronUpdaterCheckForUpdatesError: (error) =>
+                logUpdaterWarning(error.message, {
+                  errorTag: error._tag,
+                  cause: describeUpdateErrorCause(error.cause),
+                }),
+            }),
+          );
+        }
       }
       state = yield* Ref.get(updateStateRef);
       if (state.status !== "available") {
         return { accepted: true, completed: false };
       }
       yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
+      if (Option.isSome(githubZipUpdater)) {
+        const candidate = yield* Ref.get(githubZipCandidateRef);
+        if (Option.isNone(candidate)) {
+          yield* updateState((current) =>
+            reduceDesktopUpdateStateOnDownloadFailure(
+              current,
+              "No GitHub release candidate is available for download.",
+            ),
+          );
+          return { accepted: true, completed: false };
+        }
+        yield* logUpdaterInfo("downloading update via GitHub zip updater", {
+          version: candidate.value.version,
+        });
+        const downloadContext = yield* Effect.context<never>();
+        const runProgress = (percent: number) => {
+          void Effect.runPromiseWith(downloadContext)(handleDownloadProgress({ percent }));
+        };
+        return yield* githubZipUpdater.value
+          .download({ candidate: candidate.value, onProgress: runProgress })
+          .pipe(
+            Effect.flatMap((downloaded) =>
+              Ref.set(githubZipDownloadedRef, Option.some(downloaded)).pipe(
+                Effect.andThen(
+                  handleUpdateDownloaded({
+                    version: downloaded.version,
+                    downloadedFile: downloaded.extractedAppPath,
+                  }),
+                ),
+                Effect.as({ accepted: true, completed: true }),
+              ),
+            ),
+            Effect.catchTags({
+              GithubZipUpdateError: Effect.fn("desktop.updates.handleGithubZipDownloadFailure")(
+                function* (error) {
+                  const cause = describeUpdateErrorCause(error.cause);
+                  yield* updateState((current) =>
+                    reduceDesktopUpdateStateOnDownloadFailure(current, `${error.message} ${cause}`),
+                  );
+                  yield* logUpdaterError(error.message, { errorTag: error._tag, cause });
+                  return { accepted: true, completed: false };
+                },
+              ),
+            }),
+          );
+      }
       yield* electronUpdater.setDisableDifferentialDownload(
         isArm64HostRunningIntelBuild(environment.runtimeInfo),
       );
@@ -960,6 +1098,29 @@ export const make = Effect.gen(function* () {
             ],
             { concurrency: "unbounded" },
           );
+          const githubZipUpdater = yield* Ref.get(githubZipUpdaterRef);
+          if (Option.isSome(githubZipUpdater)) {
+            const downloaded = yield* Ref.get(githubZipDownloadedRef);
+            if (Option.isNone(downloaded)) {
+              yield* recoverFailedInstall("No downloaded GitHub zip update is ready to install.");
+              return { accepted: true, completed: false, failed: true };
+            }
+            return yield* githubZipUpdater.value.install(downloaded.value).pipe(
+              Effect.as({ accepted: true, completed: false, failed: false }),
+              Effect.catchTags({
+                GithubZipUpdateError: Effect.fn("desktop.updates.handleGithubZipInstallFailure")(
+                  function* (error) {
+                    yield* recoverFailedInstall(error.message);
+                    yield* logUpdaterError(error.message, {
+                      errorTag: error._tag,
+                      cause: describeUpdateErrorCause(error.cause),
+                    });
+                    return { accepted: true, completed: false, failed: true };
+                  },
+                ),
+              }),
+            );
+          }
           yield* electronUpdater.quitAndInstall({
             isSilent: true,
             isForceRunAfter: true,
@@ -1368,6 +1529,41 @@ export const make = Effect.gen(function* () {
         return;
       }
       yield* Ref.set(updaterConfiguredRef, true);
+
+      const unsignedUpdaterEnvFlag = yield* DesktopConfig.trimmedString(
+        "T3CODE_UNSIGNED_GITHUB_UPDATER",
+      ).pipe(Effect.orElseSucceed(() => Option.none<string>()));
+      const unsignedGithubFeed = resolveUnsignedMacGithubFeed({
+        platform: environment.platform,
+        isPackaged: environment.isPackaged,
+        isDevelopment: environment.isDevelopment,
+        mockUpdates,
+        policyFeedUrl: policy.feedUrl,
+        appUpdateYml: Option.getOrUndefined(appUpdateYmlConfig),
+        envFlag: Option.getOrUndefined(unsignedUpdaterEnvFlag),
+      });
+      if (unsignedGithubFeed !== null) {
+        yield* Ref.set(
+          githubZipUpdaterRef,
+          Option.some(
+            createGithubZipUpdater({
+              target: unsignedGithubFeed,
+              currentVersion: environment.appVersion,
+              runtimeInfo: environment.runtimeInfo,
+              baseDir: environment.baseDir,
+              resourcesPath: environment.resourcesPath,
+              logDir: environment.logDir,
+            }),
+          ),
+        );
+        yield* logUpdaterInfo("using unsigned macOS GitHub zip updater", {
+          owner: unsignedGithubFeed.owner,
+          repo: unsignedGithubFeed.repo,
+          channel: settings.updateChannel,
+        });
+        yield* startUpdatePollers;
+        return;
+      }
 
       yield* electronUpdater.setAutoDownload(false);
       yield* electronUpdater.setAutoInstallOnAppQuit(false);

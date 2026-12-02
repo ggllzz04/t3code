@@ -213,6 +213,9 @@ interface AntigravityProviderOptions {
   readonly rememberRuntimeModes?: (modes: ReadonlyArray<RuntimeMode>) => Effect.Effect<void>;
   /** Last saved values, because the health check does not run a PATH agy and observes neither. */
   readonly rememberedMetadata?: Pick<ServerProvider, "version" | "slashCommands">;
+  /** 通过本机 `agy -p /usage` 合规拉取额度窗口，与每分钟健康检查解耦。 */
+  readonly checkUsageLimits?: Effect.Effect<ServerProvider["usageLimits"]>;
+  readonly invalidateUsageCache?: Effect.Effect<void>;
 }
 
 const RUNTIME_MODES_WITHOUT_AUTO = [
@@ -406,6 +409,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     haveSettingsChanged: () => false,
     initialSnapshot: () => getSnapshot,
     checkProvider: checkProvider(),
+    ...(options.checkUsageLimits !== undefined
+      ? {
+          checkUsageLimits: options.checkUsageLimits,
+          recoverUsageOnInterval: true,
+        }
+      : {}),
+    ...(options.invalidateUsageCache !== undefined
+      ? { invalidateUsageCache: options.invalidateUsageCache }
+      : {}),
     enrichSnapshot: ({ publishSnapshot }) =>
       Stream.merge(
         SubscriptionRef.changes(metadata),
@@ -418,6 +430,28 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
         ),
       ),
   });
+
+  const refreshManagedUsage = managed.refreshUsage ?? Effect.void;
+  if (settings.enabled && options.checkUsageLimits !== undefined) {
+    // 独立于每分钟健康检查，延迟启动并按 5 分钟节流刷新 CLI 额度。
+    yield* Effect.forkScoped(
+      Effect.sleep("5 seconds").pipe(
+        Effect.andThen(refreshManagedUsage),
+        Effect.andThen(
+          Effect.sleep("5 minutes").pipe(Effect.andThen(refreshManagedUsage), Effect.forever),
+        ),
+        Effect.ignore,
+      ),
+    );
+  }
+
+  const getMergedSnapshot = Effect.all([getSnapshot, managed.getSnapshot]).pipe(
+    Effect.map(([stamped, managedSnapshot]) =>
+      managedSnapshot.usageLimits !== undefined
+        ? { ...stamped, usageLimits: managedSnapshot.usageLimits }
+        : stamped,
+    ),
+  );
 
   const onSessionStarted = Effect.fn("AntigravityProvider.onSessionStarted")(function* (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
@@ -579,7 +613,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     cwd: string,
     skills?: ServerProvider["skills"],
   ) {
-    const snapshot = yield* getSnapshot;
+    const snapshot = yield* getMergedSnapshot;
     const workspace = snapshot.workspaceSnapshots?.find((entry) => entry.cwd === cwd);
     if (skills) {
       discoveredSkills.set(cwd, skills);
@@ -606,8 +640,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       : { ...snapshot, skills: resolvedSkills };
   });
 
+  const refreshUsage = options.invalidateUsageCache
+    ? options.invalidateUsageCache.pipe(Effect.andThen(refreshManagedUsage))
+    : refreshManagedUsage;
+
   return {
-    snapshot: { ...managed, getSnapshot },
+    snapshot: { ...managed, getSnapshot: getMergedSnapshot, refreshUsage },
     onSessionStarted,
     onConfigOptionsUpdated,
     onAvailableCommands,

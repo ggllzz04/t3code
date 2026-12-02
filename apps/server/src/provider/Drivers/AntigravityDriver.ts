@@ -94,6 +94,7 @@ import {
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
+import { makeAntigravityCliUsageLimitsProbe } from "../custom/antigravityCliUsageLimits.ts";
 import { discoverAntigravitySkills, resolveAntigravityUserHome } from "./AntigravitySkills.ts";
 
 const DRIVER = ProviderDriverKind.make("antigravity");
@@ -745,10 +746,16 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    const cliUsageLimits = yield* makeAntigravityCliUsageLimitsProbe({
+      environment: processEnvironment,
+    });
+
     const provider = yield* makeAntigravityProvider(settings, {
       environment: processEnvironment,
       stampIdentity: classifyModels,
       resolveMaintenance,
+      checkUsageLimits: cliUsageLimits.checkUsageLimits,
+      invalidateUsageCache: cliUsageLimits.invalidateCache,
       snapshotInputChanges: Stream.merge(
         installation.changes.pipe(
           Stream.changesWith(
