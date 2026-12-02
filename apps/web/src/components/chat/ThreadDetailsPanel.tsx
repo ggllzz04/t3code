@@ -333,16 +333,6 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
         return (
           <>
             <div className="group/details-items">
-              {props.powertools !== undefined ? (
-                <ThreadDetailsPowertools
-                  environmentId={props.environmentId}
-                  usage={props.usage}
-                  taskList={props.taskList}
-                  powertools={props.powertools}
-                  pinned={powertoolsPinned}
-                  onPinnedChange={setPowertoolsPinned}
-                />
-              ) : null}
               <ThreadDetailsBlocks order={order} blocks={blocks} density={density} />
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}
@@ -363,6 +353,17 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   </span>
                 </ThreadDetailsControl>
               </div>
+
+              {props.powertools !== undefined ? (
+                <ThreadDetailsPowertools
+                  environmentId={props.environmentId}
+                  usage={props.usage}
+                  taskList={props.taskList}
+                  powertools={props.powertools}
+                  pinned={powertoolsPinned}
+                  onPinnedChange={setPowertoolsPinned}
+                />
+              ) : null}
             </div>
 
             <Menu
